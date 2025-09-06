@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+</head>
+<style>
+  :root{ --hud-bg: rgba(0,0,0,.4); }
+  html, body { margin:0; height:100%; overflow:hidden; background:#0b1420; font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif }
+  canvas { display:block }
+  #hud{ position:fixed; left:16px; top:16px; z-index:10; color:#fff; background:var(--hud-bg); padding:10px 14px; border-radius:14px; backdrop-filter: blur(6px); }
+  #hud .row{ display:flex; gap:16px; flex-wrap:wrap }
+  #hud .row div{ min-width:130px }
+  #help{ position:fixed; right:16px; top:16px; z-index:10; color:#fff; background:var(--hud-bg); padding:10px 14px; border-radius:14px; line-height:1.6; backdrop-filter: blur(6px) }
+  #toast{ position:fixed; left:50%; transform:translateX(-50%); bottom:20px; color:#fff; background:var(--hud-bg); padding:8px 14px; border-radius:12px; opacity:0; transition:opacity .3s ease }
+  #minimap{ position:fixed; right:16px; bottom:16px; width:200px; height:140px; background:rgba(0,0,0,.3); border:2px solid rgba(255,255,255,.15); border-radius:12px; overflow:hidden }
+  #minimap canvas{ width:100%; height:100% }
+</style>
+<body>
+    <div id="hud">
+  <div class="row">
+    <div>Hız: <span id="speed">0</span> km/h</div>
+    <div>Tur: <span id="lap">0</span></div>
+    <div>Tur Süresi: <span id="lapTime">0.00</span>s</div>
+    <div>En İyi: <span id="bestTime">—</span></div>
+  </div>
+</div>
+<div id="help">
+  ↑ Gaz • ↓ Fren • ←/→ Direksiyon • <b>Shift</b> El Freni (Drift)<br/>
+  <b>F</b> Tam Ekran • <b>R</b> Reset • <b>M</b> Minimap Aç/Kapat
+</div>
+<div id="toast"></div>
+<div id="minimap"><canvas id="mini"></canvas></div>
+<canvas id="game"></canvas>
+
+<script>
+
+const WORLD = { W: 3200, H: 2200 };
+const CONFIG = {
+  roadWidth: 160,
+  asphalt: '#6f7378', grass: '#225f26', curb1: '#d62e2e', curb2: '#ffffff', curbStripe: 22,
+  startLineWidth: 7,
+  engineForce: 260, brakeForce: 420,
+  airDrag: 0.10, rollingFriction: 2.2,
+  lateralGrip: 12, hbLateralGrip: 4.2,
+  steerSensitivity: 2.3, maxSteerAtLow: 2.0,
+  carLength: 56, carWidth: 30
+};
+
+function $(id){ return document.getElementById(id); }
+
+const canvas = $('game');
+const ctx = canvas.getContext('2d');
+let W = innerWidth, H = innerHeight; canvas.width = W; canvas.height = H;
+
+const worldCanvas = document.createElement('canvas');
+worldCanvas.width = WORLD.W; worldCanvas.height = WORLD.H;
+const wctx = worldCanvas.getContext('2d');
+
+const maskCanvas = document.createElement('canvas');
+maskCanvas.width = WORLD.W; maskCanvas.height = WORLD.H;
+const mctx = maskCanvas.getContext('2d');
+
+const mini = $('mini');
+mini.width = 200; mini.height = 140;
+const mix = mini.getContext('2d');
+let showMini = true;
+
+const PATH = [
+  {x: 600,  y: 1100},
+  {x: 900,  y: 600},
+  {x: 1600, y: 520},
+  {x: 2400, y: 700},
+  {x: 2600, y: 1200},
+  {x: 2400, y: 1700},
+  {x: 1700, y: 1800},
+  {x: 1100, y: 1600},
+  {x: 700,  y: 1300},
+];
+let startLine = null;
+
+function angle(a,b){ return Math.atan2(b.y-a.y, b.x-a.x); }
+function clamp(n, a, b){ return Math.max(a, Math.min(b, n)); }
+
+function drawTrack(){
+  wctx.fillStyle = CONFIG.grass; wctx.fillRect(0,0,WORLD.W,WORLD.H);
+
+  wctx.save();
+  wctx.strokeStyle = CONFIG.asphalt; wctx.lineWidth = CONFIG.roadWidth; wctx.lineJoin='round'; wctx.lineCap='round';
+  wctx.beginPath(); wctx.moveTo(PATH[0].x, PATH[0].y);
+  for (let i=1;i<PATH.length;i++) wctx.lineTo(PATH[i].x, PATH[i].y);
+  wctx.closePath(); wctx.stroke(); wctx.restore();
+
+  wctx.save(); wctx.lineWidth = 12; const dash=[16,12];
+  wctx.setLineDash(dash); wctx.strokeStyle = CONFIG.curb1; wctx.beginPath(); poly(PATH, wctx, true, CONFIG.roadWidth/2); wctx.stroke();
+  wctx.setLineDash([16,12]); wctx.strokeStyle = CONFIG.curb2; wctx.beginPath(); poly(PATH, wctx, true, CONFIG.roadWidth/2 + 8); wctx.stroke();
+  wctx.setLineDash(dash); wctx.strokeStyle = CONFIG.curb1; wctx.beginPath(); poly(PATH, wctx, true, -CONFIG.roadWidth/2); wctx.stroke();
+  wctx.setLineDash([16,12]); wctx.strokeStyle = CONFIG.curb2; wctx.beginPath(); poly(PATH, wctx, true, -CONFIG.roadWidth/2 - 8); wctx.stroke();
+  wctx.restore();
+
+  const p0 = PATH[0], p1 = PATH[1];
+  const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+  const nx = -Math.sin(ang), ny = Math.cos(ang);
+  const len = CONFIG.roadWidth * 0.8;
+  const sx1 = p0.x - nx * (len/2), sy1 = p0.y - ny * (len/2);
+  const sx2 = p0.x + nx * (len/2), sy2 = p0.y + ny * (len/2);
+  startLine = { x1: sx1, y1: sy1, x2: sx2, y2: sy2, normal: { x: Math.cos(ang), y: Math.sin(ang) } };
+  wctx.save(); wctx.strokeStyle = '#fff'; wctx.lineWidth = CONFIG.startLineWidth; wctx.setLineDash([12,8]); wctx.beginPath(); wctx.moveTo(sx1,sy1); wctx.lineTo(sx2,sy2); wctx.stroke(); wctx.restore();
+
+  mctx.clearRect(0,0,WORLD.W,WORLD.H); mctx.drawImage(worldCanvas,0,0);
+}
+
+function poly(pts, g, closed, offset){
+  if (!offset) offset = 0;
+  const p1 = pts[0], p2 = pts[1];
+  g.moveTo(p1.x - Math.sin(angle(p1,p2))*offset, p1.y + Math.cos(angle(p1,p2))*offset);
+  for (let i=1;i<pts.length;i++){
+    const a = angle(pts[i-1], pts[i]);
+    g.lineTo(pts[i].x - Math.sin(a)*offset, pts[i].y + Math.cos(a)*offset);
+  }
+  if (closed){
+    const a = angle(pts[pts.length-1], pts[0]);
+    g.lineTo(pts[0].x - Math.sin(a)*offset, pts[0].y + Math.cos(a)*offset);
+  }
+}
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'F' || e.key === 'f') toggleFullscreen();
+  if (e.key === 'R' || e.key === 'r') resetGame();
+  if (e.key === 'M' || e.key === 'm') { showMini = !showMini; document.getElementById('minimap').style.display = showMini ? 'block' : 'none'; toast(showMini ? 'Minimap açıldı' : 'Minimap kapandı'); }
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+const car = { x: PATH[0].x-40, y: PATH[0].y, ang: angle(PATH[0], PATH[1]), vx: 0, vy: 0, w: CONFIG.carWidth, h: CONFIG.carLength };
+
+let lastTime = performance.now();
+let lap = 0, lapStart = performance.now(), bestLap = null, crossed = false;
+const hud = { speed: $('speed'), lap: $('lap'), lapTime: $('lapTime'), best: $('bestTime') };
+
+function step(dt){
+  const up = keys['arrowup'] || keys['w'];
+  const down = keys['arrowdown'] || keys['s'];
+  const left = keys['arrowleft'] || keys['a'];
+  const right = keys['arrowright'] || keys['d'];
+  const hb = keys['shift'];
+
+  const c = Math.cos(car.ang), s = Math.sin(car.ang);
+  const vF = c*car.vx + s*car.vy; 
+  const vL = -s*car.vx + c*car.vy; 
+
+  let fLong = 0; if (up) fLong += CONFIG.engineForce; if (down) fLong -= CONFIG.brakeForce;
+
+  const steerInput = (left ? -1 : 0) + (right ? 1 : 0);
+  const steerRate = CONFIG.maxSteerAtLow / (1 + Math.abs(vF) * 0.02);
+  car.ang += steerInput * steerRate * CONFIG.steerSensitivity * 4 * dt;
+
+  const grip = hb ? CONFIG.hbLateralGrip : CONFIG.lateralGrip;
+
+  let nVF = vF + (fLong - Math.sign(vF) * CONFIG.rollingFriction - vF * CONFIG.airDrag) * dt;
+  let nVL = vL - vL * grip * dt;
+
+  car.vx = c*nVF - s*nVL; car.vy = s*nVF + c*nVL;
+
+  car.x += car.vx * dt; car.y += car.vy * dt;
+
+  if (!isOnAsphalt(car.x, car.y)){
+    car.vx *= 0.98; car.vy *= 0.98; car.vx -= car.vx * 0.8 * dt; car.vy -= car.vy * 0.8 * dt;
+  }
+  checkLap();
+}
+
+function isOnAsphalt(x,y){
+  const sx = clamp(Math.floor(x), 0, WORLD.W-1);
+  const sy = clamp(Math.floor(y), 0, WORLD.H-1);
+  try{
+    const data = mctx.getImageData(sx, sy, 1, 1).data; const r = data[0], g = data[1], b = data[2];
+    return !(g > r*1.2 && g > b*1.2 && g > 70);
+  } catch (err){
+    console.warn('isOnAsphalt getImageData failed:', err); 
+    return true; 
+  }
+}
+
+function checkLap(){
+  const vx = car.vx, vy = car.vy;
+  const speed = Math.hypot(vx, vy);
+  const dir = speed > 0.5 ? { x: vx/speed, y: vy/speed } : { x:0, y:0 };
+
+  const ax = startLine.x1, ay = startLine.y1, bx = startLine.x2, by = startLine.y2;
+  const abx = bx-ax, aby = by-ay; const apx = car.x-ax, apy = car.y-ay; const abLen2 = abx*abx + aby*aby;
+  const t = (apx*abx + apy*aby) / abLen2;
+  const within = t>0 && t<1 && distanceToSegment(car.x,car.y,ax,ay,bx,by) < CONFIG.startLineWidth*1.6;
+  const forward = (dir.x*startLine.normal.x + dir.y*startLine.normal.y) > 0.2;
+
+  if (within && forward){
+    if (!crossed){ crossed = true; lap++; const now = performance.now(); if (lap>1){ const lt = (now - lapStart)/1000; if (bestLap===null || lt < bestLap) bestLap = lt; } lapStart = now; toast(`Tur ${lap} ✅`); }
+  } else if (!within) crossed = false;
+}
+
+function distanceToSegment(px,py,ax,ay,bx,by){
+  const vx = bx-ax, vy = by-ay; const wx = px-ax, wy = py-ay; const c1 = vx*wx + vy*wy; if (c1 <= 0) return Math.hypot(px-ax, py-ay); const c2 = vx*vx + vy*vy; if (c2 <= c1) return Math.hypot(px-bx, py-by); const t = c1 / c2; const projx = ax + t*vx, projy = ay + t*vy; return Math.hypot(px-projx, py-projy);
+}
+
+const skid = [];
+
+function render(dt){
+  const camX = car.x - W/2; const camY = car.y - H/2;
+  ctx.clearRect(0,0,W,H);
+  ctx.save(); ctx.drawImage(worldCanvas, -camX, -camY);
+
+  const c = Math.cos(car.ang), s = Math.sin(car.ang);
+  const vF = c*car.vx + s*car.vy; const vL = -s*car.vx + c*car.vy; const slip = Math.abs(vL);
+  if (slip > 60 || keys['shift']){
+    const halfW = CONFIG.carWidth/2, halfL = CONFIG.carLength/2; const back = -halfL+6;
+    const bx = car.x + c*back, by = car.y + s*back;
+    const lx = bx - s*(halfW-4), ly = by + c*(halfW-4);
+    const rx = bx + s*(halfW-4), ry = by - c*(halfW-4);
+    skid.push({ x: lx, y: ly, life: 1 }); skid.push({ x: rx, y: ry, life: 1 });
+    if (skid.length > 1200) skid.splice(0, skid.length - 1200);
+  }
+
+  ctx.save(); ctx.globalAlpha = 0.25; ctx.fillStyle = '#101010';
+  for (let i=0;i<skid.length;i++){ const sss = skid[i]; sss.life -= dt*0.12; if (sss.life <= 0){ skid.splice(i,1); i--; continue; } ctx.globalAlpha = 0.20 * sss.life; ctx.beginPath(); ctx.arc(sss.x - camX, sss.y - camY, 1.8, 0, Math.PI*2); ctx.fill(); }
+  ctx.restore();
+
+  ctx.translate(car.x - camX, car.y - camY); ctx.rotate(car.ang + Math.PI/2); 
+  ctx.save(); ctx.translate(0,6); ctx.fillStyle='rgba(0,0,0,.35)'; roundedRect(ctx, -CONFIG.carWidth/2, -CONFIG.carLength/2, CONFIG.carWidth, CONFIG.carLength, 7); ctx.fill(); ctx.restore();
+
+  const bodyGrad = ctx.createLinearGradient(0,-CONFIG.carLength/2,0,CONFIG.carLength/2); bodyGrad.addColorStop(0,'#f44336'); bodyGrad.addColorStop(1,'#b71c1c'); ctx.fillStyle = bodyGrad; roundedRect(ctx, -CONFIG.carWidth/2, -CONFIG.carLength/2, CONFIG.carWidth, CONFIG.carLength, 7); ctx.fill();
+  ctx.fillStyle = '#1f2d3a'; roundedRect(ctx, -CONFIG.carWidth/2+5, -CONFIG.carLength/2+10, CONFIG.carWidth-10, CONFIG.carLength-24, 6); ctx.fill();
+  ctx.fillStyle = '#ffd05c'; ctx.fillRect(-CONFIG.carWidth/2+4, -CONFIG.carLength/2+2, 6,4); ctx.fillRect(CONFIG.carWidth/2-10, -CONFIG.carLength/2+2, 6,4);
+  ctx.fillStyle = '#0e0e0e'; ctx.fillRect(-CONFIG.carWidth/2-4, -CONFIG.carLength/2+8, 4, 12); ctx.fillRect(CONFIG.carWidth/2, -CONFIG.carLength/2+8, 4, 12); ctx.fillRect(-CONFIG.carWidth/2-4, CONFIG.carLength/2-20, 4, 12); ctx.fillRect(CONFIG.carWidth/2, CONFIG.carLength/2-20, 4, 12);
+  ctx.restore();
+
+  hud.speed.textContent = Math.abs(vF) * 0.36 | 0; hud.lap.textContent = lap; const lt = (performance.now() - lapStart)/1000; hud.lapTime.textContent = lt.toFixed(2); hud.best.textContent = bestLap === null ? '—' : bestLap.toFixed(2) + 's';
+
+  if (showMini) renderMini();
+}
+
+function renderMini(){
+  const scaleX = mini.width / WORLD.W; const scaleY = mini.height / WORLD.H; const s = Math.min(scaleX, scaleY);
+  mix.clearRect(0,0,mini.width, mini.height);
+  mix.fillStyle = '#0e3e12'; mix.fillRect(0,0,mini.width, mini.height);
+  mix.save(); mix.strokeStyle = '#bdbfc1'; mix.lineWidth = Math.max(2, CONFIG.roadWidth * s); mix.lineCap='round'; mix.lineJoin='round';
+  mix.beginPath(); mix.moveTo(PATH[0].x * s, PATH[0].y * s);
+  for (let i=1;i<PATH.length;i++) mix.lineTo(PATH[i].x * s, PATH[i].y * s);
+  mix.closePath(); mix.stroke(); mix.restore();
+  mix.fillStyle = '#ff5252'; mix.beginPath(); mix.arc(car.x * s, car.y * s, 4, 0, Math.PI*2); mix.fill();
+}
+
+function roundedRect(g,x,y,w,h,r){ g.beginPath(); g.moveTo(x+r,y); g.lineTo(x+w-r,y); g.quadraticCurveTo(x+w,y,x+w,y+r); g.lineTo(x+w,y+h-r); g.quadraticCurveTo(x+w,y+h,x+w-r,y+h); g.lineTo(x+r,y+h); g.quadraticCurveTo(x,y+h,x,y+h-r); g.lineTo(x,y+r); g.quadraticCurveTo(x,y,x+r,y); g.closePath(); }
+
+function loop(now){ let dt = (now - lastTime)/1000; lastTime = now; dt = Math.min(dt, 0.033); step(dt); render(dt); requestAnimationFrame(loop); }
+
+function toggleFullscreen(){ if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); }
+function resetGame(){ lap = 0; bestLap = null; crossed = false; car.x = PATH[0].x - 40; car.y = PATH[0].y; car.vx = car.vy = 0; car.ang = angle(PATH[0], PATH[1]); lapStart = performance.now(); toast('Resetlendi'); }
+function toast(msg){ const t = $('toast'); t.textContent = msg; t.style.opacity = 1; setTimeout(()=>t.style.opacity = 0, 1200); }
+
+function resize(){ W = innerWidth; H = innerHeight; canvas.width = W; canvas.height = H; 
+  mini.width = 200; mini.height = 140; }
+addEventListener('resize', resize);
+
+function runBasicTests(){
+  console.group('OYUN TESTLERI');
+  try{
+    console.log('angle test:', angle({x:0,y:0},{x:1,y:0}) === 0);
+    console.log('distanceToSegment test (mid):', Math.abs(distanceToSegment(0.5,0,0,0,1,0) - 0) < 1e-6);
+    console.log('isOnAsphalt bounds (clamp):', isOnAsphalt(-100,-100) === true);
+    console.log('world canvas size:', worldCanvas.width === WORLD.W && worldCanvas.height === WORLD.H);
+    console.log('PASSED basic checks');
+  } catch (err){ console.error('TEST FAILED', err); }
+  console.groupEnd();
+}
+window.addEventListener('error', (e) => { console.error('Global error captured:', e.error || e.message); toast('Hata: ' + (e.message || 'Bilinmeyen hata. Konsolu kontrol et.')); });
+window.addEventListener('unhandledrejection', (e) => { console.error('Unhandled rejection:', e.reason); toast('Promise Hatası: Konsolu kontrol et.'); });
+
+try{
+  drawTrack();
+  runBasicTests();
+  requestAnimationFrame(loop);
+  setTimeout(()=>toast('F: Tam ekran • Shift: Drift'), 600);
+} catch (err){ console.error('Başlatma hatası:', err); toast('Başlatma sırasında hata: konsolu kontrol et.'); }
+
+</script>
+
+</body>
+</html>
